@@ -154,7 +154,12 @@ class Float:
     @classmethod
     def decode(self, val):
         sign = -1 if (val >> 31) else 1
-        exp = ((val >> 23) & 0xff) - 127
+        raw_exp = (val >> 23) & 0xff
+        if raw_exp == 0xff:
+            return Float(
+                127, sign * ~(-1 << 24)
+            )
+        exp = raw_exp - 127
         prec = (1 << 23) | (val & ~(-1 << 23))
         if exp == -127:
             prec &= ~1 << 23
@@ -175,7 +180,7 @@ class Float:
         return Float(
             self.exp + other.exp - 23,
             self.prec * other.prec
-        )
+        ).normalized()
 
     @property
     def is_inf(self):
@@ -210,15 +215,30 @@ class Float:
         return a.prec > b.prec
 
     def normalize(self):
-        shiftdown = ((self.prec >> 24) ^ (self.prec >> 25)).bit_length()
-        self.prec = self.prec + (1 << shiftdown >> 1) >> shiftdown
-        self.exp += shiftdown
+        if self.prec == 0:
+            self.exp = -126
+            return
+        sign = self.sign
+        prec = self.prec * sign
+        shiftdown = max(prec.bit_length() - 24, 0)
+        if shiftdown:
+            half = 1 << (shiftdown - 1)
+            rem = prec & ((1 << shiftdown) - 1)
+            prec >>= shiftdown
+            if rem > half or (rem == half and (prec & 1)):
+                prec += 1
+            self.exp += shiftdown
+        if prec >= (1 << 24):
+            prec >>= 1
+            self.exp += 1
+        self.prec = sign * prec
 
         if self.exp > 127:
             self.exp = 127
-            self.prec = self.sign * ~(-1 << 24)
+            self.prec = sign * ~(-1 << 24)
+            return
 
-        while self.prec * self.sign >> 23 == 0 \
+        while abs(self.prec) >> 23 == 0 \
                 and self.exp > -126:
             self.exp -= 1
             self.prec <<= 1
@@ -227,7 +247,7 @@ class Float:
             self.exp += 1
             self.prec >>= 1
 
-        if self.prec * self.sign < (1 << 23):
+        if abs(self.prec) < (1 << 23):
             assert self.exp == -126
             self.prec = 0
 
@@ -352,7 +372,8 @@ def exec_1inst(ctx, inst):
     elif opcode == Opcode.SUB2:
         out = (-op1 + op2) & 0x7fff_ffff
     elif opcode in [Opcode.FCMP, Opcode.FCMP2]:
-        if Float.decode(op2) > Float.decode(op1):
+        a, b = Float.with_common_exp(Float.decode(op2), Float.decode(op1))
+        if a.prec > b.prec or (opcode == Opcode.FCMP and a.prec == b.prec):
             res = Float(23, 1)
         else:
             res = Float(23, -1)
