@@ -37,6 +37,13 @@ class GeneralInstr(BitFieldsValue):
     OPCODE1 = 7,   0
 
 class Opcode(IntEnum):
+    # 0x000..0x07f are the fixed-point multiply family:
+    #   opcode = (mode << 5) | (31 - shift)
+    #   mode 0: FRACMULT (saturating product)
+    #   mode 1: FRACMULTACC (op1 + product)
+    #   mode 2: FRACMULTSUB_REV (product - op1)
+    #   mode 3: FRACMULTSUB (op1 - product)
+    # 0x100..0x19f alias the corresponding low-byte 0x000..0x09f opcodes.
     FRACMULT = 0x00
 
     ADD  = 0x80
@@ -123,10 +130,63 @@ class Opcode(IntEnum):
     # more of the pure opcodes that follow below.
     # ---
 
+    # Truncating counterparts of the 0x1c0..0x1d8 float opcodes
+    FADD_T         = 0xc0
+    FADD_ABS_T     = 0xc1
+    FADD_DIV2_T    = 0xc2
+    FSUB_T         = 0xc3
+    FSUB_ABS_T     = 0xc4
+    FSUB_DIV2_T    = 0xc5
+    FMULT_T        = 0xc6
+    FMULTACC_T     = 0xc7
+    FMULTSUB_REV_T = 0xc8
+    FCOPYSIGN      = 0xc9
+
+    # Approximate hardware math functions (unmodelled, see exec_1inst)
+    FRECIP  = 0xca
+    FRSQRT  = 0xcb
+    FLOG2   = 0xcc
+    FEXP2   = 0xcd
+    FSIN    = 0xce
+    FCOS    = 0xcf
+
+    FMULT_NEG_T     = 0xd6
+    FMULTACC_NEG_T  = 0xd7
+    FMULTSUB_T      = 0xd8
+    FCOPYSIGN_NEG   = 0xd9
+
     FCMP    = 0xe0
     FCMP2   = 0xe1
+    FCMP_NE = 0xe2
+    FMIN    = 0xe3
+    FMAX    = 0xe4
     FMUX    = 0xe5
+    FEXP_EXTRACT  = 0xe6
+    FMANT_EXTRACT = 0xe7
+    F32_MAG_ENCODE = 0xe8
+    FMEDIAN = 0xe9
+    F2I_TRUNC = 0xea
+    F2I_FLOOR = 0xeb
+    F2I_ROUND = 0xec
     F32_FMT = 0xed
+    F32_FMT_FLOOR = 0xee
+    F32_FMT_ROUND = 0xef
+    FQUANT_TRUNC = 0xf0
+    FQUANT_FLOOR = 0xf1
+    FQUANT_ROUND = 0xf2
+    FMIN2 = 0xf3
+    FMAX2 = 0xf4
+    FMUX2 = 0xf5
+    FMAX3 = 0xf6
+    FMUX3 = 0xf7
+    FMEDIAN2 = 0xf8
+    FMEDIAN3 = 0xf9
+    FMEDIAN4 = 0xfa
+    FMEDIAN5 = 0xfb
+    FMEDIAN6 = 0xfc
+    FMEDIAN7 = 0xfd
+    FMEDIAN8 = 0xfe
+    FMEDIAN9 = 0xff
 
     # sample bad input: fff287df + 45108c24
     FADD      = 0x1c0
@@ -137,11 +197,24 @@ class Opcode(IntEnum):
     FSUB_DIV2 = 0x1c5
 
     # TODO: join into opcodes with flags
-    FMULT        = 0x1c6
-    FMULTACC     = 0x1c7
-    FMULT_NEG    = 0x1d6
-    FMULTACC_NEG = 0x1d7
-    FMULTSUB     = 0x1d8
+    FMULT          = 0x1c6
+    FMULTACC       = 0x1c7
+    FMULTSUB_REV   = 0x1c8
+    FCOPYSIGN_HI   = 0x1c9
+    FMULT_NEG      = 0x1d6
+    FMULTACC_NEG   = 0x1d7
+    FMULTSUB       = 0x1d8
+    FCOPYSIGN_NEG_HI = 0x1d9
+
+    # Mirrors of the approximate math functions above
+    FRECIP_HI = 0x1ca
+    FRSQRT_HI = 0x1cb
+    FLOG2_HI  = 0x1cc
+    FEXP2_HI  = 0x1cd
+    FSIN_HI   = 0x1ce
+    FCOS_HI   = 0x1cf
+
+    # High-byte aliases: 0x1e0..0x1ff alias low-byte 0xe0..0xff
 
     MULT31 = 0x2e0 # <- appears equivalent to FRACMULT
     # ...
@@ -174,13 +247,16 @@ class Float:
             127, ~(-1 << 24) * sign
         )
 
-    def __mul__(self, other):
-        #if self.is_inf or other.is_inf:
-        #    return Float.inf(self.sign * other.sign)
+    def mul(self, other, truncate=False):
         return Float(
             self.exp + other.exp - 23,
             self.prec * other.prec
-        ).normalized()
+        ).normalized(truncate)
+
+    def __mul__(self, other):
+        #if self.is_inf or other.is_inf:
+        #    return Float.inf(self.sign * other.sign)
+        return self.mul(other)
 
     @property
     def is_inf(self):
@@ -214,7 +290,7 @@ class Float:
         a, b = Float.with_common_exp(self, other)
         return a.prec > b.prec
 
-    def normalize(self):
+    def normalize(self, truncate=False):
         if self.prec == 0:
             self.exp = -126
             return
@@ -225,7 +301,7 @@ class Float:
             half = 1 << (shiftdown - 1)
             rem = prec & ((1 << shiftdown) - 1)
             prec >>= shiftdown
-            if rem > half or (rem == half and (prec & 1)):
+            if not truncate and (rem > half or (rem == half and (prec & 1))):
                 prec += 1
             self.exp += shiftdown
         if prec >= (1 << 24):
@@ -251,9 +327,9 @@ class Float:
             assert self.exp == -126
             self.prec = 0
 
-    def normalized(self):
+    def normalized(self, truncate=False):
         ret = Float(self.exp, self.prec)
-        ret.normalize()
+        ret.normalize(truncate)
         return ret
 
     def abs(self):
@@ -276,6 +352,116 @@ def fmt_s32(val):
 def s32_clamp(val):
     return min(max(val, -0x8000_0000), 0x7fff_ffff)
 
+def f32_from_int(val):
+    if val == 0:
+        return 0
+    sign = -1 if val < 0 else 1
+    mag = abs(val)
+    exp = mag.bit_length() - 1
+    prec = mag << (24 - mag.bit_length())
+    return Float(exp, sign * prec).encode()
+
+def f32_from_scaled_int(q, exp2, sign):
+    if q == 0:
+        return 0
+    b = q.bit_length()
+    if b > 24:
+        sh = b - 24
+        rem = q & ((1 << sh) - 1)
+        q >>= sh
+        half = 1 << (sh - 1)
+        if rem > half or (rem == half and (q & 1)):
+            q += 1
+        exp = exp2 + b - 1
+        if q >= (1 << 24):
+            q >>= 1
+            exp += 1
+    else:
+        q <<= 24 - b
+        exp = exp2 + b - 1
+    return Float(exp, sign * q).normalized().encode()
+
+def f32_fmt(op2, op3, mode):
+    x = s32(op3)
+    exp = (s32(op2) >> 24) - 8
+    if x == 0:
+        return 0
+    sh = max(abs(x).bit_length() - 24, 0)
+    if sh:
+        if mode == 'trunc':
+            q = x >> sh if x >= 0 else -((-x) >> sh)
+        elif mode == 'floor':
+            q = x >> sh
+        else:
+            sign = 1 if x >= 0 else -1
+            m = abs(x)
+            q = m >> sh
+            half = 1 << (sh - 1)
+            if m & ((1 << sh) - 1) >= half:
+                q += 1
+            q *= sign
+    else:
+        q = x
+    return Float(exp + sh, q).normalized().encode()
+
+def f2i_scaled(op2, op3, mode):
+    k = (s32(op2) >> 24) + 31
+    f = Float.decode(op3)
+    if f.prec == 0:
+        return 0
+    sign = 1 if f.prec > 0 else -1
+    m = abs(f.prec)
+    exp = f.exp + k - 23
+    if exp >= 0:
+        q = m << exp
+        rem = 0
+    else:
+        sh = -exp
+        if sh >= m.bit_length():
+            q = 0
+            rem = m
+        else:
+            q = m >> sh
+            rem = m & ((1 << sh) - 1)
+    if mode == 'floor':
+        if sign < 0 and rem:
+            q += 1
+    elif mode == 'round' and exp < 0:
+        half = 1 << (-exp - 1)
+        if rem > half or rem == half:
+            q += 1
+    if sign < 0:
+        q = -q
+    return fmt_s32(min(max(q, -0x8000_0000), 0x7fff_ffff))
+
+def quantize_float(op2, op3, mode):
+    s = s32(op2) >> 24
+    f = Float.decode(op3)
+    if f.prec == 0:
+        return 0
+    sign = 1 if f.prec > 0 else -1
+    m = abs(f.prec)
+    e = f.exp - 23 - s
+    if e >= 0:
+        q = m << e
+        rem = 0
+    else:
+        sh = -e
+        if sh >= m.bit_length():
+            q = 0
+            rem = m
+        else:
+            q = m >> sh
+            rem = m & ((1 << sh) - 1)
+    if mode == 'floor':
+        if sign < 0 and rem:
+            q += 1
+    elif mode == 'round' and e < 0:
+        half = 1 << (-e - 1)
+        if rem > half or rem == half:
+            q += 1
+    return f32_from_scaled_int(q, s, sign)
+
 def exec_1inst(ctx, inst):
     i0, i1, i2, i3 = inst
     banks = [ctx.bank0, ctx.bank1, ctx.bank2, ctx.bank3]
@@ -295,11 +481,43 @@ def exec_1inst(ctx, inst):
 
     # get opcode
     opcode = i0_fields.OPCODE2 << 8 | i0_fields.OPCODE1
+    truncate = False
+
+    if 0x100 <= opcode <= 0x19f:
+        opcode -= 0x100
+    elif 0x1e0 <= opcode <= 0x1ff:
+        opcode -= 0x100
+
+    if opcode in (Opcode.FMUX2, Opcode.FMUX3):
+        opcode = Opcode.FMUX
+    elif 0x0da <= opcode <= 0x0df or 0x1da <= opcode <= 0x1df:
+        opcode = Opcode.ZERO
+    elif Opcode.FADD_T <= opcode <= Opcode.FMULTACC_T:
+        truncate = True
+        opcode = opcode + (Opcode.FADD - Opcode.FADD_T)
+    elif opcode == Opcode.FMULTSUB_REV_T:
+        truncate = True
+        opcode = Opcode.FMULTSUB_REV
+    elif Opcode.FMULT_NEG_T <= opcode <= Opcode.FMULTSUB_T:
+        truncate = True
+        opcode = opcode + (Opcode.FMULT_NEG - Opcode.FMULT_NEG_T)
+
     out = None
 
-    if opcode == Opcode.FRACMULT:
-        out = fmt_s32(s32(op2) * s32(op3) >> 31)
-    if opcode == Opcode.ADD:
+    if opcode <= 0x7f:
+        shift = 31 - (opcode & 0x1f)
+        mode = (opcode >> 5) & 3
+        product = s32_clamp(s32(op2) * s32(op3) >> shift)
+        if mode == 0:
+            res = product
+        elif mode == 1:
+            res = s32_clamp(s32(op1) + product)
+        elif mode == 2:
+            res = s32_clamp(product - s32(op1))
+        else:
+            res = s32_clamp(s32(op1) - product)
+        out = fmt_s32(res)
+    elif opcode == Opcode.ADD:
         out = fmt_s32(s32_clamp(s32(op2) + s32(op1)))
     elif opcode == Opcode.ADD_DIV2:
         inm = (s32(op2) + s32(op1)) // 2
@@ -383,44 +601,98 @@ def exec_1inst(ctx, inst):
             out = Float.decode(op2).normalized().encode()
         else:
             out = Float.decode(op1).normalized().encode()
-    elif opcode == Opcode.F32_FMT:
-        exp = (s32(op2) >> 24) - 8
-        sign = -1 if op3 >> 31 else 1
-        prec = s32(op3) * sign
-        # crop extra bits, normalize() might erroneously round them up
-        shiftdown = max(prec.bit_length() - 24, 0)
-        prec >>= shiftdown
-        exp += shiftdown
-        out = Float(exp, prec * sign).normalized().encode()
+    elif opcode == Opcode.F32_MAG_ENCODE:
+        sg = op3 >> 31
+        mag = abs(s32(op3))
+        out = (sg << 31) | ((sg ^ 1) << 30) | ((mag & 0x7fffff) << 7)
+    elif opcode in (Opcode.F2I_TRUNC, Opcode.F2I_FLOOR, Opcode.F2I_ROUND):
+        mode = ('trunc', 'floor', 'round')[opcode - Opcode.F2I_TRUNC]
+        out = f2i_scaled(op2, op3, mode)
+    elif opcode in (Opcode.FQUANT_TRUNC, Opcode.FQUANT_FLOOR,
+                    Opcode.FQUANT_ROUND):
+        mode = ('trunc', 'floor', 'round')[opcode - Opcode.FQUANT_TRUNC]
+        out = quantize_float(op2, op3, mode)
+    elif opcode in (Opcode.F32_FMT, Opcode.F32_FMT_FLOOR,
+                    Opcode.F32_FMT_ROUND):
+        mode = 'trunc' if opcode == Opcode.F32_FMT else \
+               ('floor' if opcode == Opcode.F32_FMT_FLOOR else 'round')
+        out = f32_fmt(op2, op3, mode)
+    elif opcode == Opcode.FCMP_NE:
+        a, b = Float.with_common_exp(Float.decode(op1), Float.decode(op2))
+        res = Float(23, -1 if a.prec == b.prec else 1)
+        out = res.normalized().encode()
+    elif opcode in (Opcode.FMIN, Opcode.FMAX, Opcode.FMIN2, Opcode.FMAX2,
+                    Opcode.FMAX3):
+        f1 = Float.decode(op1)
+        f2 = Float.decode(op2)
+        if opcode in (Opcode.FMAX, Opcode.FMAX2, Opcode.FMAX3):
+            sel = f1 if f1 > f2 else f2
+        else:
+            sel = f1 if f2 > f1 else f2
+        out = sel.normalized().encode()
+    elif opcode == Opcode.FEXP_EXTRACT:
+        out = f32_from_int(Float.decode(op3).exp)
+    elif opcode == Opcode.FMANT_EXTRACT:
+        out = Float(-1, Float.decode(op3).prec).encode()
+    elif opcode == Opcode.FMEDIAN or Opcode.FMEDIAN2 <= opcode <= Opcode.FMEDIAN9:
+        vals = [Float.decode(op1), Float.decode(op2), Float.decode(op3)]
+        if vals[0] > vals[1]:
+            vals[0], vals[1] = vals[1], vals[0]
+        if vals[1] > vals[2]:
+            vals[1], vals[2] = vals[2], vals[1]
+        if vals[0] > vals[1]:
+            vals[0], vals[1] = vals[1], vals[0]
+        out = vals[1].normalized().encode()
+    elif opcode in (Opcode.FCOPYSIGN, Opcode.FCOPYSIGN_HI,
+                    Opcode.FCOPYSIGN_NEG, Opcode.FCOPYSIGN_NEG_HI):
+        f2 = Float.decode(op2)
+        f3 = Float.decode(op3)
+        mag = Float(f2.exp, abs(f2.prec)).normalized()
+        sign = -f3.sign if opcode in (Opcode.FCOPYSIGN_NEG,
+                                      Opcode.FCOPYSIGN_NEG_HI) else f3.sign
+        out = Float(mag.exp, mag.prec * sign).encode()
     elif opcode == Opcode.FADD:
-        out = (Float.decode(op1) + Float.decode(op2)).normalized().encode()
+        out = (Float.decode(op1) + Float.decode(op2)).normalized(truncate).encode()
     elif opcode == Opcode.FADD_ABS:
-        out = (Float.decode(op1) + Float.decode(op2)).abs().normalized().encode()
+        out = (Float.decode(op1) + Float.decode(op2)).abs().normalized(truncate).encode()
     elif opcode == Opcode.FADD_DIV2:
-        out = ((Float.decode(op1) + Float.decode(op2)) * Float(22, 1)).normalized().encode()
+        out = (Float.decode(op1) + Float.decode(op2)).mul(Float(22, 1), truncate).normalized(truncate).encode()
     elif opcode == Opcode.FSUB:
-        out = (Float.decode(op2) - Float.decode(op1)).normalized().encode()
+        out = (Float.decode(op2) - Float.decode(op1)).normalized(truncate).encode()
     elif opcode == Opcode.FSUB_ABS:
-        out = (Float.decode(op2) - Float.decode(op1)).abs().normalized().encode()
+        out = (Float.decode(op2) - Float.decode(op1)).abs().normalized(truncate).encode()
     elif opcode == Opcode.FSUB_DIV2:
-        out = ((Float.decode(op2) - Float.decode(op1)) * Float(22, 1)).normalized().encode()
+        out = (Float.decode(op2) - Float.decode(op1)).mul(Float(22, 1), truncate).normalized(truncate).encode()
     elif opcode in [Opcode.FMULT, Opcode.FMULT_NEG]:
-        res = Float.decode(op2) * Float.decode(op3)
+        res = Float.decode(op2).mul(Float.decode(op3), truncate)
         if opcode == Opcode.FMULT_NEG:
-            res *= Float(23, -1)
-        out = res.normalized().encode()
+            res = Float(res.exp, -res.prec)
+        out = res.normalized(truncate).encode()
     elif opcode in [Opcode.FMULTACC, Opcode.FMULTACC_NEG]:
-        res = Float.decode(op2) * Float.decode(op3) + Float.decode(op1)
+        res = Float.decode(op2).mul(Float.decode(op3), truncate) + Float.decode(op1)
         if opcode == Opcode.FMULTACC_NEG:
-            res *= Float(23, -1)
-        out = res.normalized().encode()
+            res = Float(res.exp, -res.prec)
+        out = res.normalized(truncate).encode()
     elif opcode == Opcode.FMULTSUB:
-        out = (Float.decode(op1) - \
-                Float.decode(op2) * Float.decode(op3)).normalized().encode()
+        res = Float.decode(op2).mul(Float.decode(op3), truncate)
+        out = (Float.decode(op1) - res).normalized(truncate).encode()
+    elif opcode == Opcode.FMULTSUB_REV:
+        res = Float.decode(op2).mul(Float.decode(op3), truncate) - Float.decode(op1)
+        out = res.normalized(truncate).encode()
     elif opcode >= Opcode.MULT31 and opcode <= Opcode.MULT0:
         shift = Opcode.MULT0 - opcode
         out = fmt_s32(s32(op2) * s32(op3) >> shift)
     else:
+        # Unmodelled approximate hardware math functions on op3:
+        #   FRECIP / FRECIP_HI: sign(op3) / |x|   (max finite on zero)
+        #   FRSQRT / FRSQRT_HI: 1 / sqrt(|x|)     (max finite on zero)
+        #   FLOG2 / FLOG2_HI: log2(|x|)           (toward-zero float result)
+        #   FEXP2 / FEXP2_HI: 2 ** x              (overflow to max finite, underflow to 0)
+        #   FSIN / FSIN_HI: sin(pi * x)
+        #   FCOS / FCOS_HI: cos(pi * x)
+        # Their exact low-bit rounding/approximation behavior is not yet
+        # modeled; these are left unimplemented rather than overfitting the
+        # test corpus.
         raise NotImplementedError()
 
     if out is not None:
